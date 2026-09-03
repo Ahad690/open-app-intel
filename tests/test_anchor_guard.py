@@ -287,17 +287,35 @@ def test_abuse_scan_duplicate_flooding():
     assert any("duplicate flooding" in r for r in reasons)
 
 
-def test_abuse_scan_distribution_outlier_vs_reference():
-    from appscope.federation.automerge_prs import abuse_scan
-    seg = {"platform": "android", "category": "all", "country": "us", "list_type": "top-free", "window_days": 30}
-    # Reference: ~100k/month at this segment. Needs >= outlier_min_rows (30) rows —
-    # a thin reference swings on a single app, so it may not arbitrate (measured:
-    # n=3..11 game segments spanned 115x and wrongly rejected a valid batch).
+def test_segment_deviation_is_advisory_not_blocking():
+    """The per-segment median comparison is REPORTED but must never hold a PR.
+
+    It deadlocked the pipeline three times (16, then 11, then 27 stacked PRs) and
+    never caught real abuse: rows are correlated (one worldwide flow is paired
+    with every country's rank), and an all-time reference vs a recent slice drifts
+    by nature. Inflation is bounded by the absolute ceiling instead, which needs
+    no baseline. See automerge_prs.outlier_notes.
+    """
+    from appscope.federation.automerge_prs import abuse_scan, outlier_notes
+    seg = {"platform": "android", "category": "all", "country": "us",
+           "list_type": "top-free", "window_days": 30}
     reference = [{**seg, "rank": r, "observed_downloads": 100_000} for r in range(1, 41)]
-    # PR: same segment but ~5,000,000/month (50x) -> outlier.
     pr_rows = [{**seg, "rank": r, "observed_downloads": 5_000_000} for r in range(1, 41)]
-    reasons = abuse_scan(pr_rows, reference, None)
-    assert any("outlier" in r for r in reasons)
+
+    # Advisory channel sees the 50x deviation...
+    notes = outlier_notes(pr_rows, reference, None)
+    assert any("50.00x" in n or "segment" in n for n in notes), notes
+    # ...and the blocking channel stays silent (well under the 100M/mo ceiling).
+    assert abuse_scan(pr_rows, reference, None) == []
+
+
+def test_absolute_ceiling_still_blocks():
+    """Demoting the comparative check must not weaken the guard that does work."""
+    from appscope.federation.automerge_prs import abuse_scan
+    seg = {"platform": "android", "category": "all", "country": "us",
+           "list_type": "top-free", "window_days": 1}
+    rows = [{**seg, "rank": 1, "observed_downloads": 50_000_000}]  # 1.5B/month
+    assert any("exceeds ceiling" in r for r in abuse_scan(rows, [], None))
 
 
 def test_abuse_scan_outlier_silent_without_enough_reference():

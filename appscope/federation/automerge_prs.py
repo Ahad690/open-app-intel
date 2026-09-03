@@ -195,7 +195,40 @@ def abuse_scan(
         if uniq / len(rows) < cfg["min_unique_ratio"]:
             reasons.append(f"only {uniq}/{len(rows)} unique rows (duplicate flooding)")
 
-    # 3. Per-segment median outlier vs the reference distribution (main).
+    # NOTE: the per-segment median comparison used to live here and BLOCK. It is
+    # now advisory — see outlier_notes() for the measured reason why.
+    return reasons
+
+
+def outlier_notes(
+    rows: list[dict], reference_rows: list[dict] | None, cfg: dict | None = None
+) -> list[str]:
+    """ADVISORY per-segment deviation notes. Reported, never blocking.
+
+    This began as a blocking guard against scale manipulation and had to be
+    demoted, because in this dataset it cannot tell manipulation from ordinary
+    non-stationarity. It deadlocked the pipeline three times (16, then 11, then
+    27 stacked PRs) and never once caught real abuse.
+
+    Three structural reasons, all measured on live data:
+      1. Rows are not independent. One WORLDWIDE flow is paired with every
+         country's rank, so a handful of apps set a segment's median — the
+         reference for tools/gb, tools/in, tools/jp and tools/us all sat within a
+         hair of 8.5M because they were largely the same app.
+      2. The reference is all-time while a PR is a recent slice, so the two
+         sample different periods. Drift is expected, not anomalous.
+      3. Segment membership churns nightly as charts move.
+    In one representative PR, 32 of 36 segments fell in 0.44x-1.81x while four
+    tools/all segments hit 0.09x-0.13x purely because their thin early reference
+    was dominated by repeated high flows.
+
+    What still blocks: additive-only, the row cap, schema/PII/range validity,
+    the absolute 100M/month ceiling, and duplicate flooding. The ceiling is the
+    real anti-inflation defence and, unlike this one, does not depend on a
+    trustworthy baseline.
+    """
+    cfg = {**DEFAULT_ABUSE, **(cfg or {})}
+    notes: list[str] = []
     ref_med = _segment_monthly_medians(reference_rows or [])
     factor = cfg["outlier_factor"]
     min_rows = cfg["outlier_min_rows"]
@@ -213,11 +246,11 @@ def abuse_scan(
             continue
         ratio = statistics.median(vals) / ref_median
         if ratio > factor or ratio < 1 / factor:
-            reasons.append(
+            notes.append(
                 f"segment {seg} median {int(statistics.median(vals))} is "
-                f"{ratio:.1f}x the reference {int(ref_median)} (outlier)"
+                f"{ratio:.2f}x the reference {int(ref_median)}"
             )
-    return reasons
+    return notes
 
 
 def load_main_reference(api, repo_id: str) -> list[dict]:
@@ -297,7 +330,8 @@ def evaluate_pr(
       L1b  adds at least one contribution file
       L2   total added rows <= max_rows (anti-flood)
       L3   every added anchor row is a valid public anchor (no banned fields)
-      L4   anti-abuse heuristics clean (ceilings / dup-flood / outlier)
+      L4   anti-abuse heuristics clean (ceilings / dup-flood);
+           per-segment deviation is ADVISORY only (see outlier_notes)
     """
     from huggingface_hub import hf_hub_download
 
@@ -365,12 +399,16 @@ def evaluate_pr(
                 "reason": f"too_large: {len(all_rows)} rows exceeds max_rows={max_rows}",
             }
 
-    # L4 — anti-abuse heuristics.
+    # L4 — anti-abuse heuristics (blocking: ceilings + duplicate flooding).
     abuse = abuse_scan(all_rows, reference_rows, abuse_cfg)
     if abuse:
         return {"num": num, "merge": False, "reason": f"suspicious: {'; '.join(abuse)}"}
 
-    return {"num": num, "merge": True, "reason": "all_public_anchors", "rows": len(all_rows)}
+    # Advisory only — surfaced in the merge comment so a deviation stays visible
+    # without gatekeeping legitimate data. See outlier_notes().
+    notes = outlier_notes(all_rows, reference_rows, abuse_cfg)
+    return {"num": num, "merge": True, "reason": "all_public_anchors",
+            "rows": len(all_rows), "notes": notes}
 
 
 def run(
@@ -411,10 +449,17 @@ def run(
                 if dry_run:
                     log.info("[dry-run] would merge PR #%s (%s rows)", d.num, verdict.get("rows"))
                 else:
+                    note_txt = ""
+                    if verdict.get("notes"):
+                        note_txt = (
+                            "\n\nAdvisory (not blocking) — segment medians that "
+                            "differ from the all-time reference:\n- "
+                            + "\n- ".join(verdict["notes"][:8])
+                        )
                     api.merge_pull_request(
                         repo_id, d.num, repo_type="dataset",
                         comment=f"Auto-merged: {verdict.get('rows')} validated public anchors. "
-                                f"No ad/creator/identity fields present.",
+                                f"No ad/creator/identity fields present." + note_txt,
                     )
                     log.info("merged PR #%s (%s rows)", d.num, verdict.get("rows"))
             else:
