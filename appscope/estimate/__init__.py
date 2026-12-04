@@ -63,7 +63,9 @@ def estimate_app(db, app_id: str, country: str = "us", config=None) -> dict:
 
     rank = latest["rank"]
     list_type = latest.get("list_type") or "top-free"
-    category = app.get("category") or latest.get("category") or "all"
+    # Calibration is per chart: use the category of the chart the rank was
+    # observed in (e.g. "all"), not the app's store category ("Music & Audio").
+    category = latest.get("category") or app.get("category") or "all"
     sources.append(f"rank_history:{latest.get('captured_on')}")
 
     calib = db.get_calibration(platform, list_type, category, country)
