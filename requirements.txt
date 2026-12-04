@@ -5,7 +5,7 @@ apscheduler>=3.10
 pydantic>=2
 google-play-scraper>=1.2
 huggingface_hub>=0.23
-mcp>=1.2
+mcp>=1.2,<2   # 2.x renamed FastMCP; mcp_server.py targets the 1.x API
 
 # Optional (operator-installed as needed):
 #   psycopg2-binary        # Postgres backend
